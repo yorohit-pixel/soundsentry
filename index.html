@@ -126,6 +126,13 @@
         </select>
       </div>
       <div class="row">
+        <label for="detVersion">Detection</label>
+        <select id="detVersion">
+          <option value="1">Version 1: one threshold, 1 s chunks</option>
+          <option value="2">Version 2: per-sound thresholds, 2 in a row</option>
+        </select>
+      </div>
+      <div class="row" id="thrRow">
         <label for="threshold">Threshold</label>
         <input type="range" id="threshold" min="0.05" max="0.9" step="0.05" value="0.3">
         <span id="thrVal" class="pct">0.30</span>
@@ -169,7 +176,7 @@
 
 <script type="module">
 // ---------------------------------------------------------------------------
-// SoundSentry, Version 1
+// SoundSentry, Version 1 and Version 2
 // Classifies microphone audio about once per second with YAMNet (Google
 // MediaPipe), which knows 521 AudioSet sound labels. Six target sounds are
 // built from groups of those labels. A target alerts when its score is above
@@ -181,7 +188,12 @@ const MP_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio@${MP_VERSION
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite";
 
 const CHUNK_SECONDS = 1.0;   // how much audio is classified at a time
-const COOLDOWN_MS = 3000;    // the same sound will not alert again within 3 s
+const COOLDOWN_MS = 3000;
+// Version 2 (tuned on separate practice clips in the machine test):
+// classify a 1 s window every 0.5 s, use a threshold for each sound,
+// alert only after 2 windows in a row pass, and only the strongest sound alerts.
+const V2_HOP_SECONDS = 0.5;
+const V2_THRESHOLDS = { fire: 0.6, siren: 0.15, door: 0.05, knock: 0.05, horn: 0.05, baby: 0.15 };    // the same sound will not alert again within 3 s
 const FLASH_MS = 3000;       // how long the full-screen flash lasts
 const FLASH_HALF_PERIOD = 250; // 250 ms on, 250 ms off = 2 flashes per second
 
@@ -212,6 +224,8 @@ const state = {
   enabled: store.get("enabled", Object.fromEntries(TARGETS.map(t => [t.id, true]))),
   design: store.get("design", "A"),
   threshold: store.get("threshold", 0.3),
+  version: store.get("version", 1),
+  streak: {},             // Version 2: windows in a row above threshold
   userTest: false,
   pcode: "",
   log: [],
@@ -245,11 +259,16 @@ for (const t of TARGETS) {
   $("preview").appendChild(opt);
 }
 
+function thrFor(id) { return state.version === 2 ? V2_THRESHOLDS[id] : state.threshold; }
 function drawThreshold() {
   $("thrVal").textContent = state.threshold.toFixed(2);
-  for (const t of TARGETS) $("thr-" + t.id).style.left = (state.threshold * 100) + "%";
+  for (const t of TARGETS) $("thr-" + t.id).style.left = (thrFor(t.id) * 100) + "%";
+  $("thrRow").style.display = state.version === 2 ? "none" : "";
+  $("versionTag").textContent = "Version " + state.version;
 }
 $("design").value = state.design;
+$("detVersion").value = String(state.version);
+$("detVersion").addEventListener("change", e => { state.version = parseInt(e.target.value, 10); store.set("version", state.version); state.streak = {}; buffer = new Float32Array(0); drawThreshold(); });
 $("threshold").value = state.threshold;
 drawThreshold();
 $("design").addEventListener("change", e => { state.design = e.target.value; store.set("design", state.design); });
@@ -338,7 +357,9 @@ function onAudio(samples) {
   const need = Math.round(audioCtx.sampleRate * CHUNK_SECONDS);
   if (buffer.length >= need) {
     const chunk = buffer.slice(0, need);
-    buffer = buffer.slice(need);
+    // Version 1: next chunk starts after this one. Version 2: windows overlap (new one every 0.5 s).
+    const hop = state.version === 2 ? Math.round(audioCtx.sampleRate * V2_HOP_SECONDS) : need;
+    buffer = buffer.slice(hop);
     classifyChunk(chunk, audioCtx.sampleRate);
   }
 }
@@ -364,8 +385,9 @@ function classifyChunk(chunk, sampleRate) {
   }
   updateMeters(scores);
   updateHearing(best);
-  // Alert decision (Version 1: one fixed threshold for every sound)
   const now = performance.now();
+  if (state.version === 2) { decideV2(scores, topLabel, now); return; }
+  // Alert decision (Version 1: one fixed threshold for every sound)
   for (const t of TARGETS) {
     if (!state.enabled[t.id]) continue;
     if (scores[t.id] < state.threshold) continue;
@@ -375,6 +397,26 @@ function classifyChunk(chunk, sampleRate) {
     break; // one alert at a time; the highest-priority sound in the list wins
   }
 }
+
+// Version 2 alert decision
+function decideV2(scores, topLabel, now) {
+  const ready = [];
+  for (const t of TARGETS) {
+    const above = scores[t.id] >= V2_THRESHOLDS[t.id];
+    state.streak[t.id] = above ? (state.streak[t.id] || 0) + 1 : 0;
+    if (!state.enabled[t.id] || state.streak[t.id] < 2) continue;
+    if (now - (state.lastAlert[t.id] || -1e9) < COOLDOWN_MS) continue;
+    ready.push(t);
+  }
+  if (!ready.length) return;
+  // Only the strongest sound (score compared with its own threshold) alerts
+  ready.sort((a, b) => scores[b.id] / V2_THRESHOLDS[b.id] - scores[a.id] / V2_THRESHOLDS[a.id]);
+  const t = ready[0];
+  state.lastAlert[t.id] = now;
+  fireAlert(t, scores[t.id], topLabel[t.id]);
+}
+
+window.__soundsentryTest = { decideV2, state }; // for automated testing only
 
 function updateMeters(scores) {
   for (const t of TARGETS) {
